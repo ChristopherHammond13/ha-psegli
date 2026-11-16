@@ -11,7 +11,8 @@ import requests
 from bs4 import BeautifulSoup
 
 from .const import ATTR_COMPARISON, ATTR_DESCRIPTION, ATTR_LAST_UPDATE
-from .exceptions import InvalidAuth
+from .exceptions import InvalidAuth, PSEGConnectionError
+from .statistics import portal_timestamp
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,8 +24,8 @@ class PSEGLIClient:
         """Initialize the client."""
         self.cookie = cookie
         self.session = requests.Session()
+        self._set_session_cookies(cookie)
         self.session.headers.update({
-            "Cookie": cookie,
             "Referer": "https://mysmartenergy.psegliny.com/Dashboard",
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -40,10 +41,30 @@ class PSEGLIClient:
             "Sec-Gpc": "1"
         })
 
+    def _set_session_cookies(self, cookie: str) -> None:
+        """Seed the session jar so server cookie rotations are retained."""
+        self.session.cookies.clear()
+        self.session.headers.pop("Cookie", None)
+        for item in cookie.split(";"):
+            name, separator, value = item.strip().partition("=")
+            if not separator or not name:
+                continue
+            self.session.cookies.set(
+                name,
+                value,
+                domain="mysmartenergy.psegliny.com",
+                path="/",
+            )
+
+    def get_cookie_string(self) -> str:
+        """Return current cookies from the session cookie jar as a header string."""
+        jar_cookies = "; ".join(f"{c.name}={c.value}" for c in self.session.cookies)
+        return jar_cookies or self.cookie
+
     def update_cookie(self, new_cookie: str) -> None:
         """Update the cookie in this client instance."""
         self.cookie = new_cookie
-        self.session.headers.update({"Cookie": new_cookie})
+        self._set_session_cookies(new_cookie)
         _LOGGER.debug("Updated client cookie to: %s", new_cookie[:50] + "..." if len(new_cookie) > 50 else new_cookie)
 
     def _test_connection_sync(self) -> bool:
@@ -56,12 +77,26 @@ class PSEGLIClient:
             if self._is_logged_out(response):
                 _LOGGER.error("Cookie rejected - redirected to login page")
                 raise InvalidAuth("Cookie rejected - redirected to login page")
-            
+
+            # PSEG can return an HTTP-200 expired-session page without changing
+            # the URL. A usable Dashboard must contain the anti-forgery token
+            # consumed by the statistics requests.
+            token = BeautifulSoup(response.text, "html.parser").find(
+                "input", attrs={"name": "__RequestVerificationToken"}
+            )
+            if token is None or not token.get("value"):
+                _LOGGER.error("Cookie rejected - Dashboard verification token missing")
+                raise InvalidAuth("Cookie rejected - Dashboard verification token missing")
+
             _LOGGER.debug("PSEG connection test successful")
             return True
+        except (InvalidAuth, PSEGConnectionError):
+            raise
         except requests.exceptions.RequestException as err:
-            _LOGGER.error("Failed to connect to PSEG: %s", err)
-            raise InvalidAuth("Invalid authentication") from err
+            _LOGGER.warning(
+                "Unable to reach PSEG; preserving the existing session: %s", err
+            )
+            raise PSEGConnectionError("Unable to reach PSEG") from err
 
     @staticmethod
     def _is_logged_out(response: requests.Response) -> bool:
@@ -105,10 +140,8 @@ class PSEGLIClient:
         token_match = re.search(r'name="__RequestVerificationToken" type="hidden" value="([^"]+)"', dashboard_response.text)
         if token_match:
             request_token = token_match.group(1)
-            _LOGGER.debug("Found RequestVerificationToken: %s...", request_token[:20])
         else:
-            _LOGGER.error("Could not find RequestVerificationToken on /Dashboard")
-            raise InvalidAuth("Could not find RequestVerificationToken on /Dashboard")
+            raise InvalidAuth("Failed to extract RequestVerificationToken from Dashboard page")
         
         return dashboard_response.text, request_token
 
@@ -124,8 +157,8 @@ class PSEGLIClient:
             "Start": start_date.strftime("%Y-%m-%d"),
             "End": end_date.strftime("%Y-%m-%d"),
             "IsRangeOpen": "False",
-            "MaintainMaxDate": "true",
-            "SelectedViaDateRange": "False",
+            "MaintainMaxDate": "false",
+            "SelectedViaDateRange": "True",
             "ChartComparison": "1",
             "ChartComparison2": "0",
             "ChartComparison3": "0",
@@ -172,21 +205,18 @@ class PSEGLIClient:
         return chart_data
 
     def _get_usage_data_sync(self, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None, days_back: int = 0) -> Dict[str, Any]:
-        """Get usage data from PSEG (synchronous)."""
+        """Get usage data synchronously."""
         try:
             # First check if our cookie is still valid
             self._test_connection_sync()
             
-            # Calculate date range based on days_back parameter
-            if days_back == 0:
-                # Yesterday to today (accounting for data lag)
+            # Explicit windows prevent PSEG silently truncating large requests.
+            if start_date is None and end_date is None:
                 end_date = datetime.now()
-                start_date = end_date - timedelta(days=1)
-            else:
-                # days_back days ago to now
-                end_date = datetime.now()
-                start_date = end_date - timedelta(days=days_back)
-            
+                start_date = end_date - timedelta(days=days_back or 7)
+            elif start_date is None or end_date is None:
+                raise ValueError("Both start_date and end_date are required")
+
             _LOGGER.debug("Date calculation: days_back=%d, start_date=%s, end_date=%s", 
                         days_back, start_date.strftime("%Y-%m-%d"), end_date.strftime("%Y-%m-%d"))
             
@@ -203,19 +233,19 @@ class PSEGLIClient:
             widget_data = {"AjaxResults": []}
 
             return self._parse_data(widget_data, chart_data)
-
+            
+        except (InvalidAuth, PSEGConnectionError):
+            raise
         except requests.exceptions.RequestException as err:
+            _LOGGER.warning("Unable to reach PSEG; preserving the existing session: %s", err)
+            raise PSEGConnectionError("Unable to reach PSEG") from err
+        except Exception as err:
             _LOGGER.error("Failed to get usage data: %s", err)
-            raise InvalidAuth("Failed to get usage data") from err
-        except json.JSONDecodeError as err:
-            _LOGGER.error("Failed to parse JSON response: %s", err)
-            # This usually indicates an expired cookie (server returns HTML login page instead of JSON)
-            _LOGGER.error("This error typically indicates an expired authentication cookie. Please update your cookie in the PSEG integration configuration.")
-            raise InvalidAuth("Authentication cookie has expired - please update your cookie") from err
+            raise InvalidAuth(f"Failed to get usage data: {err}") from err
 
     async def get_usage_data(self, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None, days_back: int = 0) -> Dict[str, Any]:
-        """Get usage data from PSEG (async wrapper)."""
-        loop = asyncio.get_event_loop()
+        """Get usage data asynchronously."""
+        loop = asyncio.get_running_loop()
         with ThreadPoolExecutor() as executor:
             return await loop.run_in_executor(executor, self._get_usage_data_sync, start_date, end_date, days_back)
 
@@ -270,15 +300,13 @@ class PSEGLIClient:
                 for i, point in enumerate(data_points):
                     if isinstance(point, dict) and "x" in point and "y" in point:
                         # Object format: hourly data with proper structure
-                        timestamp = point["x"] / 1000
                         value = point["y"]
                         # Replace None values with 0 to ensure continuous data flow
                         if value is None:
                             value = 0
-                        # Timestamps need to be shifted by +4 hours to align with actual peak hours
-                        # Raw timestamp shows 11:00 AM but should be 3:00 PM for peak hours
-                        shifted_timestamp = timestamp + (4 * 3600)  # Add 4 hours
-                        local_time = datetime.fromtimestamp(shifted_timestamp)
+                        # Chart timestamps encode New York wall-clock labels.
+                        # Use the local UTC offset for this date, including winter.
+                        local_time = portal_timestamp(point["x"])
                         valid_points.append({
                             "timestamp": local_time,
                             "value": value
@@ -307,6 +335,4 @@ class PSEGLIClient:
                         "valid_points": valid_points  # Include the actual data points
                     }
 
-        return result 
-
- 
+        return result
