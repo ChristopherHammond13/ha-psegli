@@ -106,6 +106,7 @@ class DirectionTests(unittest.TestCase):
 class RecorderTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.rows = {}
+        self.metadata = {}
         self.queued = []
         self.events = []
         self.fail_read = False
@@ -126,6 +127,7 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
     async def drain(self):
         self.events.append("commit")
         for metadata, rows in self.queued:
+            self.metadata[metadata["statistic_id"]] = metadata
             target = self.rows.setdefault(metadata["statistic_id"], {})
             target.update({r["start"].timestamp(): r["sum"] for r in rows})
         self.queued.clear()
@@ -142,7 +144,8 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
 
     def enqueue(self, hass, metadata, rows):
         self.assertEqual(metadata["mean_type"], 0)
-        self.assertEqual(metadata["unit_class"], "energy")
+        expected_unit_class = "energy" if metadata["unit_of_measurement"] == "kWh" else None
+        self.assertEqual(metadata["unit_class"], expected_unit_class)
         self.events.append("enqueue")
         self.queued.append((metadata, rows))
 
@@ -202,6 +205,64 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
         for metadata in captured:
             self.assertFalse(metadata["has_mean"])
             self.assertNotIn("mean_type", metadata)
+
+    async def test_cost_statistics_generation_and_sums(self):
+        chart = august_15()
+        chart["Meter #123 (194) - On-Peak"] = series([1.0, 2.0])
+        rates = {"off_peak": 0.21, "on_peak": 0.36}
+
+        result = await pseg.async_import_usage(None, chart, rates=rates)
+        self.assertIn("psegli:off_peak_cost", result)
+        self.assertIn("psegli:on_peak_cost", result)
+
+        # 1. Verify metadata
+        off_cost_meta = self.metadata["psegli:off_peak_cost"]
+        self.assertEqual(off_cost_meta["statistic_id"], "psegli:off_peak_cost")
+        self.assertEqual(off_cost_meta["unit_of_measurement"], "USD")
+        self.assertIsNone(off_cost_meta["unit_class"])
+        self.assertEqual(off_cost_meta["mean_type"], 0)
+        self.assertTrue(off_cost_meta["has_sum"])
+        self.assertEqual(off_cost_meta["name"], "PSEG Off Peak Cost")
+
+        on_cost_meta = self.metadata["psegli:on_peak_cost"]
+        self.assertEqual(on_cost_meta["statistic_id"], "psegli:on_peak_cost")
+        self.assertEqual(on_cost_meta["unit_of_measurement"], "USD")
+        self.assertIsNone(on_cost_meta["unit_class"])
+        self.assertEqual(on_cost_meta["mean_type"], 0)
+        self.assertTrue(on_cost_meta["has_sum"])
+        self.assertEqual(on_cost_meta["name"], "PSEG On Peak Cost")
+
+        # 2. Verify accurate cumulative sums
+        # Off-Peak: 0.012 * 0.21 = 0.00252, 0.048 * 0.21 = 0.01008, 0.504 * 0.21 = 0.10584
+        # Total cost = 0.00252 + 0.01008 + 0.10584 = 0.11844
+        off_rows = sorted(self.rows["psegli:off_peak_cost"].items())
+        # First row is anchor with 0.0
+        self.assertEqual(off_rows[0][1], 0.0)
+        self.assertAlmostEqual(off_rows[1][1], 0.00252)
+        self.assertAlmostEqual(off_rows[2][1], 0.0126)
+        self.assertAlmostEqual(off_rows[3][1], 0.11844)
+
+        # On-Peak: 1.0 * 0.36 = 0.36, 2.0 * 0.36 = 0.72
+        # Total cost = 0.36 + 0.72 = 1.08
+        on_rows = sorted(self.rows["psegli:on_peak_cost"].items())
+        self.assertEqual(on_rows[0][1], 0.0)
+        self.assertAlmostEqual(on_rows[1][1], 0.36)
+        self.assertAlmostEqual(on_rows[2][1], 1.08)
+
+    async def test_monotonic_offset_picks_maximum_sum_before_first(self):
+        earlier_1 = datetime(2026, 8, 15, 8, tzinfo=timezone.utc).timestamp()
+        earlier_2 = datetime(2026, 8, 15, 10, tzinfo=timezone.utc).timestamp()
+        # earlier_2 has a later timestamp than earlier_1 but an unanchored/lower sum
+        self.rows["psegli:off_peak_usage"] = {earlier_1: 100.0, earlier_2: 80.0}
+        await pseg.async_import_usage(None, august_15())
+
+        first_aug15_ts = datetime(2026, 8, 15, 12, tzinfo=pseg.LOCAL_TIME).timestamp()
+        # Hardened offset picks max(100.0, 80.0) = 100.0, so first new sum = 100.0 + 0.012 = 100.012
+        self.assertAlmostEqual(self.rows["psegli:off_peak_usage"][first_aug15_ts], 100.012)
+        # Verify subsequent cumulative sums are monotonically increasing >= 100.0
+        for ts, s in self.rows["psegli:off_peak_usage"].items():
+            if ts >= first_aug15_ts:
+                self.assertGreaterEqual(s, 100.0)
 
 
 if __name__ == "__main__":

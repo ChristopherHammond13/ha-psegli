@@ -8,7 +8,17 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util.yaml import load_yaml
 
-from .const import DOMAIN, CONF_COOKIE, CONF_USERNAME, CONF_PASSWORD, CONF_MFA_METHOD
+from .const import (
+    DOMAIN,
+    CONF_COOKIE,
+    CONF_USERNAME,
+    CONF_PASSWORD,
+    CONF_MFA_METHOD,
+    CONF_OFF_PEAK_RATE,
+    CONF_ON_PEAK_RATE,
+    DEFAULT_OFF_PEAK_RATE,
+    DEFAULT_ON_PEAK_RATE,
+)
 from .psegli import PSEGLIClient
 from .exceptions import InvalidAuth
 from .auto_login import get_fresh_cookies, complete_mfa_login, MFA_REQUIRED
@@ -40,6 +50,8 @@ class PSEGLIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 username = user_input[CONF_USERNAME]
                 password = user_input[CONF_PASSWORD]
                 cookie = user_input.get(CONF_COOKIE, "")
+                off_peak_rate = float(user_input.get(CONF_OFF_PEAK_RATE, DEFAULT_OFF_PEAK_RATE))
+                on_peak_rate = float(user_input.get(CONF_ON_PEAK_RATE, DEFAULT_ON_PEAK_RATE))
                 
                 # If no cookie provided, try to get one from the addon
                 if not cookie:
@@ -55,6 +67,8 @@ class PSEGLIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             self.context["username"] = username
                             self.context["password"] = password
                             self.context["mfa_method"] = user_input.get(CONF_MFA_METHOD, "sms")
+                            self.context[CONF_OFF_PEAK_RATE] = off_peak_rate
+                            self.context[CONF_ON_PEAK_RATE] = on_peak_rate
                             return self.async_show_form(
                                 step_id="mfa",
                                 data_schema=vol.Schema({
@@ -91,6 +105,8 @@ class PSEGLIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_PASSWORD: password,
                         CONF_COOKIE: cookie,
                         CONF_MFA_METHOD: user_input.get(CONF_MFA_METHOD, "sms"),
+                        CONF_OFF_PEAK_RATE: off_peak_rate,
+                        CONF_ON_PEAK_RATE: on_peak_rate,
                     },
                 )
 
@@ -132,6 +148,12 @@ class PSEGLIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                                     CONF_PASSWORD: password,
                                     CONF_COOKIE: cookies,
                                     CONF_MFA_METHOD: mfa_method,
+                                    CONF_OFF_PEAK_RATE: self.context.get(
+                                        CONF_OFF_PEAK_RATE, DEFAULT_OFF_PEAK_RATE
+                                    ),
+                                    CONF_ON_PEAK_RATE: self.context.get(
+                                        CONF_ON_PEAK_RATE, DEFAULT_ON_PEAK_RATE
+                                    ),
                                 },
                             )
                     errors["base"] = "mfa_failed"
@@ -160,6 +182,14 @@ class PSEGLIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Required(CONF_PASSWORD): str,
             vol.Optional(CONF_COOKIE): str,
             vol.Optional(CONF_MFA_METHOD, default="sms"): vol.In(["email", "sms"]),
+            vol.Optional(
+                CONF_OFF_PEAK_RATE,
+                default=DEFAULT_OFF_PEAK_RATE,
+            ): vol.Coerce(float),
+            vol.Optional(
+                CONF_ON_PEAK_RATE,
+                default=DEFAULT_ON_PEAK_RATE,
+            ): vol.Coerce(float),
         })
 
 
@@ -178,6 +208,9 @@ class PSEGLIOptionsFlow(config_entries.OptionsFlow):
                 username = self.config_entry.data.get(CONF_USERNAME)
                 password = self.config_entry.data.get(CONF_PASSWORD)
                 new_cookie = user_input.get(CONF_COOKIE, "")
+                mfa_method = user_input.get(CONF_MFA_METHOD, self.config_entry.data.get(CONF_MFA_METHOD, "sms"))
+                off_peak_rate = float(user_input.get(CONF_OFF_PEAK_RATE, self.config_entry.data.get(CONF_OFF_PEAK_RATE, DEFAULT_OFF_PEAK_RATE)))
+                on_peak_rate = float(user_input.get(CONF_ON_PEAK_RATE, self.config_entry.data.get(CONF_ON_PEAK_RATE, DEFAULT_ON_PEAK_RATE)))
                 
                 # If user provided a new cookie, validate it
                 if new_cookie:
@@ -185,10 +218,16 @@ class PSEGLIOptionsFlow(config_entries.OptionsFlow):
                     await client.test_connection()
                     _LOGGER.debug("New cookie validation successful")
                     
-                    # Update the config entry with the new cookie
+                    # Update the config entry with the new cookie and rates
                     self.hass.config_entries.async_update_entry(
                         self.config_entry,
-                        data={**self.config_entry.data, CONF_COOKIE: new_cookie},
+                        data={
+                            **self.config_entry.data,
+                            CONF_COOKIE: new_cookie,
+                            CONF_MFA_METHOD: mfa_method,
+                            CONF_OFF_PEAK_RATE: off_peak_rate,
+                            CONF_ON_PEAK_RATE: on_peak_rate,
+                        },
                     )
                     
                     # Clear any persistent notification about expired cookies
@@ -199,18 +238,27 @@ class PSEGLIOptionsFlow(config_entries.OptionsFlow):
                     )
                     
                     return self.async_create_entry(title="", data={})
+
+                # If no new cookie provided, allow updating rates/mfa if cookie already exists
+                existing_cookie = self.config_entry.data.get(CONF_COOKIE)
+                if existing_cookie:
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry,
+                        data={
+                            **self.config_entry.data,
+                            CONF_MFA_METHOD: mfa_method,
+                            CONF_OFF_PEAK_RATE: off_peak_rate,
+                            CONF_ON_PEAK_RATE: on_peak_rate,
+                        },
+                    )
+                    return self.async_create_entry(title="", data={})
                 
-                # If no new cookie provided, try to get one from the addon
+                # If no cookie at all exists, try to get one from the addon
                 elif username and password:
-                    _LOGGER.debug("No new cookie provided, attempting to get fresh cookies from addon...")
+                    _LOGGER.debug("No cookie available, attempting to get fresh cookies from addon...")
                     try:
-                        mfa_method = user_input.get(CONF_MFA_METHOD, self.config_entry.data.get(CONF_MFA_METHOD, "sms"))
-                        # Save mfa_method if changed
-                        if mfa_method != self.config_entry.data.get(CONF_MFA_METHOD):
-                            self.hass.config_entries.async_update_entry(
-                                self.config_entry,
-                                data={**self.config_entry.data, CONF_MFA_METHOD: mfa_method},
-                            )
+                        self.context[CONF_OFF_PEAK_RATE] = off_peak_rate
+                        self.context[CONF_ON_PEAK_RATE] = on_peak_rate
                         cookies = await get_fresh_cookies(username, password, mfa_method=mfa_method)
                         
                         if cookies == MFA_REQUIRED:
@@ -234,7 +282,13 @@ class PSEGLIOptionsFlow(config_entries.OptionsFlow):
                             # Update the config entry
                             self.hass.config_entries.async_update_entry(
                                 self.config_entry,
-                                data={**self.config_entry.data, CONF_COOKIE: cookie_string},
+                                data={
+                                    **self.config_entry.data,
+                                    CONF_COOKIE: cookie_string,
+                                    CONF_MFA_METHOD: mfa_method,
+                                    CONF_OFF_PEAK_RATE: off_peak_rate,
+                                    CONF_ON_PEAK_RATE: on_peak_rate,
+                                },
                             )
                             
                             # Clear any persistent notification about expired cookies
@@ -286,7 +340,18 @@ class PSEGLIOptionsFlow(config_entries.OptionsFlow):
                         await client.test_connection()
                         self.hass.config_entries.async_update_entry(
                             self.config_entry,
-                            data={**self.config_entry.data, CONF_COOKIE: cookies},
+                            data={
+                                **self.config_entry.data,
+                                CONF_COOKIE: cookies,
+                                CONF_OFF_PEAK_RATE: self.context.get(
+                                    CONF_OFF_PEAK_RATE,
+                                    self.config_entry.data.get(CONF_OFF_PEAK_RATE, DEFAULT_OFF_PEAK_RATE),
+                                ),
+                                CONF_ON_PEAK_RATE: self.context.get(
+                                    CONF_ON_PEAK_RATE,
+                                    self.config_entry.data.get(CONF_ON_PEAK_RATE, DEFAULT_ON_PEAK_RATE),
+                                ),
+                            },
                         )
                         await self.hass.services.async_call(
                             "persistent_notification",
@@ -320,5 +385,13 @@ class PSEGLIOptionsFlow(config_entries.OptionsFlow):
                 CONF_MFA_METHOD,
                 default=self.config_entry.data.get(CONF_MFA_METHOD, "sms"),
             ): vol.In(["email", "sms"]),
+            vol.Optional(
+                CONF_OFF_PEAK_RATE,
+                default=self.config_entry.data.get(CONF_OFF_PEAK_RATE, DEFAULT_OFF_PEAK_RATE),
+            ): vol.Coerce(float),
+            vol.Optional(
+                CONF_ON_PEAK_RATE,
+                default=self.config_entry.data.get(CONF_ON_PEAK_RATE, DEFAULT_ON_PEAK_RATE),
+            ): vol.Coerce(float),
         })
 

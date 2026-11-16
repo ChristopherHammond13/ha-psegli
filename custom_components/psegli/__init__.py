@@ -10,7 +10,17 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN, CONF_USERNAME, CONF_PASSWORD, CONF_COOKIE, CONF_MFA_METHOD
+from .const import (
+    DOMAIN,
+    CONF_USERNAME,
+    CONF_PASSWORD,
+    CONF_COOKIE,
+    CONF_MFA_METHOD,
+    CONF_OFF_PEAK_RATE,
+    CONF_ON_PEAK_RATE,
+    DEFAULT_OFF_PEAK_RATE,
+    DEFAULT_ON_PEAK_RATE,
+)
 from .exceptions import InvalidAuth, PSEGConnectionError
 from .psegli import PSEGLIClient
 from .statistics import async_import_usage, date_windows, directional_points
@@ -124,12 +134,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not hass.is_running:
             _LOGGER.info("Deferring PSEG statistics until Home Assistant is running")
             return
-        raw_days = getattr(call, "data", {}).get("days_back", 0) if hasattr(call, "data") else (call.get("days_back", 0) if isinstance(call, dict) else 0)
-        exports_only = getattr(call, "data", {}).get("exports_only", False) if hasattr(call, "data") else (call.get("exports_only", False) if isinstance(call, dict) else False)
+        call_data = getattr(call, "data", {}) if hasattr(call, "data") else (call if isinstance(call, dict) else {})
+        raw_days = call_data.get("days_back", 0)
+        exports_only = call_data.get("exports_only", False)
         if isinstance(raw_days, bool) or not isinstance(raw_days, int) or not 0 <= raw_days <= 365:
             raise ValueError("days_back must be an integer from 0 through 365")
         if not isinstance(exports_only, bool):
             raise ValueError("exports_only must be a boolean")
+
+        off_peak_rate = float(call_data.get(CONF_OFF_PEAK_RATE, entry.data.get(CONF_OFF_PEAK_RATE, DEFAULT_OFF_PEAK_RATE)))
+        on_peak_rate = float(call_data.get(CONF_ON_PEAK_RATE, entry.data.get(CONF_ON_PEAK_RATE, DEFAULT_ON_PEAK_RATE)))
+        rates = {"off_peak": off_peak_rate, "on_peak": on_peak_rate}
 
         if raw_days == 0:
             if not hass.data[DOMAIN].get("initial_backfill_done"):
@@ -157,7 +172,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _LOGGER.info("No matching PSEG data for %s through %s", window_start, window_end)
                     continue
                 async with asyncio.timeout(120):
-                    imported = await async_import_usage(hass, chart, exports_only=exports_only)
+                    imported = await async_import_usage(hass, chart, exports_only=exports_only, rates=rates)
                 for statistic_id, count in imported.items():
                     counts[statistic_id] = counts.get(statistic_id, 0) + count
 

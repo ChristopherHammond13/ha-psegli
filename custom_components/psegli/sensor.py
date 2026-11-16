@@ -16,12 +16,20 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import (
+    DOMAIN,
+    CONF_OFF_PEAK_RATE,
+    CONF_ON_PEAK_RATE,
+    DEFAULT_OFF_PEAK_RATE,
+    DEFAULT_ON_PEAK_RATE,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 STAT_OFF_PEAK = "psegli:off_peak_usage"
 STAT_ON_PEAK = "psegli:on_peak_usage"
+STAT_OFF_PEAK_COST = "psegli:off_peak_cost"
+STAT_ON_PEAK_COST = "psegli:on_peak_cost"
 
 
 async def async_setup_entry(
@@ -42,6 +50,9 @@ async def async_setup_entry(
         PSEGOnPeakUsageSensor(hass, entry, device_info),
         PSEGTotalUsageSensor(hass, entry, device_info),
         PSEGLatestMeterReadSensor(hass, entry, device_info),
+        PSEGOffPeakCostSensor(hass, entry, device_info),
+        PSEGOnPeakCostSensor(hass, entry, device_info),
+        PSEGTotalCostSensor(hass, entry, device_info),
     ]
 
     async_add_entities(sensors)
@@ -235,3 +246,136 @@ class PSEGLatestMeterReadSensor(PSEGBaseSensor):
         latest_time = self.hass.data.get(DOMAIN, {}).get("latest_meter_read")
         if isinstance(latest_time, datetime):
             self._attr_native_value = latest_time if latest_time.tzinfo else latest_time.replace(tzinfo=timezone.utc)
+
+
+class PSEGOffPeakCostSensor(PSEGBaseSensor):
+    """Sensor for off-peak cumulative energy cost."""
+
+    _attr_name = "Off-Peak Cost"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_native_unit_of_measurement = "USD"
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, device_info: DeviceInfo) -> None:
+        super().__init__(hass, entry, device_info)
+        self._attr_unique_id = f"{entry.entry_id}_off_peak_cost"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return entity specific state attributes."""
+        return {
+            "rate_usd_per_kwh": float(self.entry.data.get(CONF_OFF_PEAK_RATE, DEFAULT_OFF_PEAK_RATE))
+        }
+
+    async def async_update(self) -> None:
+        """Update sensor state from recorder or latest summary."""
+        try:
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder.statistics import get_last_statistics
+
+            recorder = get_instance(self.hass)
+            stats = await recorder.async_add_executor_job(
+                get_last_statistics, self.hass, 1, STAT_OFF_PEAK_COST, True, {"sum"}
+            )
+            if stats and STAT_OFF_PEAK_COST in stats and stats[STAT_OFF_PEAK_COST]:
+                last_stat = stats[STAT_OFF_PEAK_COST][0]
+                if "sum" in last_stat and last_stat["sum"] is not None:
+                    self._attr_native_value = round(float(last_stat["sum"]), 2)
+                    return
+        except Exception as err:
+            _LOGGER.debug("Could not read off-peak cost from recorder: %s", err)
+
+        summary = self.hass.data.get(DOMAIN, {}).get("latest_summary", {})
+        if STAT_OFF_PEAK_COST in summary:
+            self._attr_native_value = round(float(summary[STAT_OFF_PEAK_COST]), 2)
+
+
+class PSEGOnPeakCostSensor(PSEGBaseSensor):
+    """Sensor for on-peak cumulative energy cost."""
+
+    _attr_name = "On-Peak Cost"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_native_unit_of_measurement = "USD"
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, device_info: DeviceInfo) -> None:
+        super().__init__(hass, entry, device_info)
+        self._attr_unique_id = f"{entry.entry_id}_on_peak_cost"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return entity specific state attributes."""
+        return {
+            "rate_usd_per_kwh": float(self.entry.data.get(CONF_ON_PEAK_RATE, DEFAULT_ON_PEAK_RATE))
+        }
+
+    async def async_update(self) -> None:
+        """Update sensor state from recorder or latest summary."""
+        try:
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder.statistics import get_last_statistics
+
+            recorder = get_instance(self.hass)
+            stats = await recorder.async_add_executor_job(
+                get_last_statistics, self.hass, 1, STAT_ON_PEAK_COST, True, {"sum"}
+            )
+            if stats and STAT_ON_PEAK_COST in stats and stats[STAT_ON_PEAK_COST]:
+                last_stat = stats[STAT_ON_PEAK_COST][0]
+                if "sum" in last_stat and last_stat["sum"] is not None:
+                    self._attr_native_value = round(float(last_stat["sum"]), 2)
+                    return
+        except Exception as err:
+            _LOGGER.debug("Could not read on-peak cost from recorder: %s", err)
+
+        summary = self.hass.data.get(DOMAIN, {}).get("latest_summary", {})
+        if STAT_ON_PEAK_COST in summary:
+            self._attr_native_value = round(float(summary[STAT_ON_PEAK_COST]), 2)
+
+
+class PSEGTotalCostSensor(PSEGBaseSensor):
+    """Sensor for total cumulative energy cost (off-peak + on-peak)."""
+
+    _attr_name = "Total Energy Cost"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_native_unit_of_measurement = "USD"
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, device_info: DeviceInfo) -> None:
+        super().__init__(hass, entry, device_info)
+        self._attr_unique_id = f"{entry.entry_id}_total_cost"
+
+    async def async_update(self) -> None:
+        """Update sensor state from recorder or latest summary."""
+        off_peak = None
+        on_peak = None
+        try:
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder.statistics import get_last_statistics
+
+            recorder = get_instance(self.hass)
+            off_stats = await recorder.async_add_executor_job(
+                get_last_statistics, self.hass, 1, STAT_OFF_PEAK_COST, True, {"sum"}
+            )
+            on_stats = await recorder.async_add_executor_job(
+                get_last_statistics, self.hass, 1, STAT_ON_PEAK_COST, True, {"sum"}
+            )
+            if off_stats and STAT_OFF_PEAK_COST in off_stats and off_stats[STAT_OFF_PEAK_COST]:
+                off_peak = off_stats[STAT_OFF_PEAK_COST][0].get("sum")
+            if on_stats and STAT_ON_PEAK_COST in on_stats and on_stats[STAT_ON_PEAK_COST]:
+                on_peak = on_stats[STAT_ON_PEAK_COST][0].get("sum")
+        except Exception as err:
+            _LOGGER.debug("Could not read cumulative cost from recorder: %s", err)
+
+        summary = self.hass.data.get(DOMAIN, {}).get("latest_summary", {})
+        if off_peak is None and STAT_OFF_PEAK_COST in summary:
+            off_peak = summary[STAT_OFF_PEAK_COST]
+        if on_peak is None and STAT_ON_PEAK_COST in summary:
+            on_peak = summary[STAT_ON_PEAK_COST]
+
+        if off_peak is not None and on_peak is not None:
+            self._attr_native_value = round(float(off_peak) + float(on_peak), 2)
+        elif off_peak is not None:
+            self._attr_native_value = round(float(off_peak), 2)
+        elif on_peak is not None:
+            self._attr_native_value = round(float(on_peak), 2)
+

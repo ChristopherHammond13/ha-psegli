@@ -74,12 +74,13 @@ def cumulative_rows(points: list, offset: float) -> list:
     return rows
 
 
-async def async_import_usage(hass, chart_data: dict, *, exports_only: bool = False):
+async def async_import_usage(hass, chart_data: dict, *, exports_only: bool = False, rates: dict[str, float] | None = None):
     """Import under the caller's lock and wait for recorder commits."""
     from homeassistant.components.recorder import get_instance
     try:
         from homeassistant.components.recorder.models import StatisticMeanType
     except ImportError:  # Keep the integration's existing minimum HA version.
+        StatisticMeanType = None
         mean_metadata = {"has_mean": False}
     else:
         mean_metadata = {"mean_type": StatisticMeanType.NONE, "unit_class": "energy"}
@@ -104,7 +105,7 @@ async def async_import_usage(hass, chart_data: dict, *, exports_only: bool = Fal
         )
         before = [row for row in previous.get(statistic_id, [])
                   if row["start"] < first.timestamp() and row.get("sum") is not None]
-        offset = max(before, key=lambda row: row["start"])["sum"] if before else 0.0
+        offset = max((row["sum"] for row in before), default=0.0)
         rows = cumulative_rows(points, offset)
         if not before:
             # Energy calculates differences between sums. Anchor a new series
@@ -118,6 +119,40 @@ async def async_import_usage(hass, chart_data: dict, *, exports_only: bool = Fal
             "name": f"PSEG {label}",
         }
         pending.append((metadata, rows))
+
+        if rates and not exports_only and statistic_id.endswith("_usage"):
+            tariff = "off_peak" if "off_peak" in statistic_id else "on_peak" if "on_peak" in statistic_id else None
+            rate = rates.get(tariff) if tariff else None
+            if rate is not None and rate > 0:
+                cost_points = [(ts, round(energy * rate, 6)) for ts, energy in points]
+                cost_statistic_id = f"psegli:{tariff}_cost"
+                cost_previous = await recorder.async_add_executor_job(
+                    statistics_during_period, hass, datetime(1970, 1, 1, tzinfo=timezone.utc),
+                    first, {cost_statistic_id}, "hour", None, {"sum"},
+                )
+                cost_before = [
+                    row for row in cost_previous.get(cost_statistic_id, [])
+                    if row["start"] < first.timestamp() and row.get("sum") is not None
+                ]
+                cost_offset = max((row["sum"] for row in cost_before), default=0.0)
+                cost_rows = cumulative_rows(cost_points, cost_offset)
+                if not cost_before:
+                    cost_rows.insert(0, {"start": first - timedelta(hours=1), "sum": 0.0})
+
+                cost_mean_metadata = (
+                    {"mean_type": StatisticMeanType.NONE, "unit_class": None}
+                    if "StatisticMeanType" in locals() and StatisticMeanType is not None
+                    else {"has_mean": False}
+                )
+                cost_metadata = {
+                    "statistic_id": cost_statistic_id,
+                    "source": "psegli",
+                    "unit_of_measurement": "USD",
+                    "has_sum": True,
+                    **cost_mean_metadata,
+                    "name": f"PSEG {tariff.replace('_', ' ').title()} Cost",
+                }
+                pending.append((cost_metadata, cost_rows))
     # Validate every series and resolve every offset before queuing any writes.
     for metadata, rows in pending:
         async_add_external_statistics(hass, metadata, rows)
