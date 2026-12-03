@@ -103,10 +103,16 @@ async def get_addon_base_url(force_refresh: bool = False) -> str:
 
 
 async def check_addon_health() -> bool:
-    """Check if the addon is available and healthy."""
+    """Check if the addon is available and healthy, refreshing discovery on failure."""
     base_url = await get_addon_base_url()
     async with aiohttp.ClientSession() as session:
-        return await _check_url_health(session, base_url)
+        if await _check_url_health(session, base_url):
+            return True
+    refreshed_url = await get_addon_base_url(force_refresh=True)
+    if refreshed_url == base_url:
+        return False
+    async with aiohttp.ClientSession() as session:
+        return await _check_url_health(session, refreshed_url)
 
 
 async def get_fresh_cookies(

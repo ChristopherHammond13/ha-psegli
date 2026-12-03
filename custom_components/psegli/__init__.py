@@ -20,6 +20,7 @@ from .const import (
     CONF_ON_PEAK_RATE,
     DEFAULT_OFF_PEAK_RATE,
     DEFAULT_ON_PEAK_RATE,
+    DAILY_SERVICE_CHARGE,
 )
 from .exceptions import InvalidAuth, PSEGConnectionError
 from .psegli import PSEGLIClient
@@ -144,11 +145,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         off_peak_rate = float(call_data.get(CONF_OFF_PEAK_RATE, entry.data.get(CONF_OFF_PEAK_RATE, DEFAULT_OFF_PEAK_RATE)))
         on_peak_rate = float(call_data.get(CONF_ON_PEAK_RATE, entry.data.get(CONF_ON_PEAK_RATE, DEFAULT_ON_PEAK_RATE)))
-        rates = {"off_peak": off_peak_rate, "on_peak": on_peak_rate}
+        rates = {"off_peak": off_peak_rate, "on_peak": on_peak_rate, "daily_service_charge": DAILY_SERVICE_CHARGE}
 
         if raw_days == 0:
             if not hass.data[DOMAIN].get("initial_backfill_done"):
-                effective_days = 30
+                effective_days = 120
             else:
                 effective_days = 7
         else:

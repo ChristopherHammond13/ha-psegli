@@ -9,6 +9,7 @@ import logging
 import random
 import time
 from typing import Optional, Dict, Any, List
+from urllib.parse import urljoin
 from playwright.async_api import async_playwright, Browser, Page, BrowserContext
 
 # Configure logging
@@ -438,7 +439,12 @@ class PSEGAutoLogin:
                             break
                         await asyncio.sleep(1.5)
                     if send_code_btn:
-                        _LOGGER.info("📤 Clicking to trigger verification code...")
+                        btn_label = (
+                            await send_code_btn.text_content()
+                            or await send_code_btn.get_attribute("value")
+                            or ""
+                        ).strip()
+                        _LOGGER.info("📤 Clicking to trigger verification code (%r)...", btn_label[:120])
                         await send_code_btn.click()
                         await asyncio.sleep(3.0)
                     else:
@@ -453,8 +459,10 @@ class PSEGAutoLogin:
                         # Try to enter the MFA code
                         _LOGGER.info("📝 Entering MFA code...")
                         try:
-                            # Okta typically uses input[name="answer"] or similar for verification codes
+                            # Okta Identity Engine uses input[name="credentials.passcode"];
+                            # Classic Okta uses input[name="answer"] or similar.
                             mfa_input = await self.page.query_selector(
+                                'input[name="credentials.passcode"], '
                                 'input[name="answer"], input[name="verificationCode"], '
                                 'input[type="text"][autocomplete="one-time-code"], '
                                 'input[id*="verification"], input[id*="answer"]'
@@ -494,7 +502,10 @@ class PSEGAutoLogin:
             try:
                 # Wait for redirect to dashboard
                 await self.page.wait_for_url(lambda url: "myaccount.psegliny.com/dashboards" in url, timeout=25000)
-                await self.page.wait_for_load_state('networkidle')
+                try:
+                    await self.page.wait_for_load_state('networkidle', timeout=15000)
+                except Exception as load_err:
+                    _LOGGER.warning("⚠️ Dashboard networkidle wait timed out (continuing): %s", load_err)
                 _LOGGER.info("✅ Dashboard loaded")
             except Exception as e:
                 # Check if we're still on the login/OAuth page (login failed)
@@ -510,109 +521,9 @@ class PSEGAutoLogin:
                     _LOGGER.error(f"❌ Failed to reach dashboard: {current_url}")
                     return False
             
-            # Step 5: Wait for exceptional dashboard to load and manually make redirect request
-            _LOGGER.info("⚡ Step 5: Waiting for exceptional dashboard and manually making redirect request...")
-            
-            # Wait for the exceptional dashboard POST request to complete
-            await asyncio.sleep(3.0)  # Give time for the POST request to complete
-            
-            # Scroll to simulate browsing and wait for content to load
-            await self.page.mouse.wheel(0, random.randint(600, 800))
-            await asyncio.sleep(random.uniform(1.0, 2.0))
-            
-            # Add additional wait to ensure page is fully loaded
-            try:
-                await self.page.wait_for_load_state('domcontentloaded', timeout=10000)
-            except Exception as e:
-                _LOGGER.warning(f"⚠️ DOM content load wait failed: {e}")
-            
-            # Check if we captured the exceptional dashboard data
-            if not self.exceptional_dashboard_data:
-                _LOGGER.warning("⚠️ Exceptional dashboard data not captured, trying direct navigation...")
-                await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded')
-            else:
-                _LOGGER.info("✅ Exceptional dashboard data captured, manually making redirect request...")
-                
-                # Manually make the redirect request with the captured headers
-                try:
-                    # Extract the important headers from the exceptional dashboard request
-                    headers = self.exceptional_dashboard_data['headers']
-                    important_headers = {
-                        'accept': headers.get('accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8'),
-                        'accept-language': headers.get('accept-language', 'en-US,en;q=0.5'),
-                        'referer': headers.get('referer', self.exceptional_dashboard),
-                        'sec-fetch-dest': 'document',
-                        'sec-fetch-mode': 'navigate',
-                        'sec-fetch-site': 'same-origin',
-                        'upgrade-insecure-requests': '1'
-                    }
-                    
-                    # Get cookies from context for the request
-                    context_cookies = await self.context.cookies()
-                    cookie_string = '; '.join([f"{cookie['name']}={cookie['value']}" for cookie in context_cookies if cookie['domain'] in ['.psegliny.com', '.myaccount.psegliny.com']])
-                    
-                    if cookie_string:
-                        important_headers['cookie'] = cookie_string
-                    
-                    _LOGGER.info(f"🔍 Making manual redirect request to {self.mysmartenergy_redirect}")
-                    
-                    # Make the redirect request manually
-                    response = await self.page.request.get(self.mysmartenergy_redirect, headers=important_headers)
-                    
-                    if response.status == 302:
-                        _LOGGER.info("✅ Redirect response received (302)")
-                        # Follow the redirect by getting the final URL
-                        final_url = response.headers.get('location')
-                        if final_url:
-                            _LOGGER.info(f"🔄 Following redirect to: {final_url}")
-                            try:
-                                await self.page.goto(final_url, wait_until='domcontentloaded', timeout=20000)
-                            except Exception as nav_error:
-                                _LOGGER.warning(f"⚠️ Redirect navigation failed: {nav_error}, trying direct navigation...")
-                                await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded', timeout=20000)
-                        else:
-                            _LOGGER.warning("⚠️ No location header in redirect, trying direct navigation...")
-                            await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded', timeout=20000)
-                    else:
-                        _LOGGER.warning(f"⚠️ Unexpected response status: {response.status}, trying direct navigation...")
-                        await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded', timeout=20000)
-                        
-                except Exception as e:
-                    _LOGGER.warning(f"⚠️ Manual redirect failed: {e}, falling back to direct navigation...")
-                    await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded', timeout=20000)
-            
-            # Wait for MySmartEnergy dashboard - use more robust navigation approach
-            try:
-                # First try to wait for the URL change
-                await self.page.wait_for_url(lambda url: "mysmartenergy.psegliny.com/Dashboard" in url, timeout=20000)
-            except Exception as e:
-                _LOGGER.warning(f"⚠️ URL wait failed: {e}, trying alternative approach...")
-                # Fallback: wait for any navigation to complete and check current URL
-                await self.page.wait_for_load_state('networkidle', timeout=20000)
-                
-                # Check if we're on the right page
-                current_url = self.page.url
-                if "mysmartenergy.psegliny.com/Dashboard" not in current_url:
-                    _LOGGER.warning(f"⚠️ Not on expected dashboard, current URL: {current_url}")
-                    # Try to navigate directly if we're not on the right page
-                    await self.page.goto(self.final_dashboard, wait_until='domcontentloaded', timeout=20000)
-            
-            await self.page.wait_for_load_state('networkidle', timeout=10000)
-            
-            _LOGGER.info("✅ MySmartEnergy Dashboard loaded")
-            
-            # Step 6: Get cookies from the final dashboard
-            _LOGGER.info("🍪 Step 6: Capturing cookies from final dashboard...")
-            
-            # Wait a moment for any additional requests to complete
-            await asyncio.sleep(3.0)
-            
-            # Get cookies from browser context
-            context_cookies = await self.context.cookies()
-            for cookie in context_cookies:
-                if cookie['domain'] in ['.psegliny.com', '.myaccount.psegliny.com', '.mysmartenergy.psegliny.com']:
-                    self.login_cookies[cookie['name']] = cookie['value']
-                    _LOGGER.info(f"🍪 Context cookie: {cookie['name']} = {cookie['value'][:50]}...")
+            # Step 5 & 6: Navigate to MySmartEnergy using the authenticated browser
+            # context and capture MySmartEnergy cookies.
+            await self._navigate_to_mysmartenergy_and_collect_cookies()
             
             _LOGGER.info("✅ Realistic browsing pattern completed successfully")
             return True
@@ -620,6 +531,100 @@ class PSEGAutoLogin:
         except Exception as e:
             _LOGGER.error(f"Error during realistic browsing: {e}")
             return False
+
+    async def _resolve_mysmartenergy_target(self) -> tuple[str, str]:
+        """Determine the MySmartEnergy SSO URL and referer from the active dashboard."""
+        target_url = self.mysmartenergy_redirect
+        try:
+            link = await self.page.query_selector(
+                'a[href*="RedirectMDMWidget" i], a[href*="mysmartenergy.psegliny.com" i]'
+            )
+            if link:
+                href = (await link.get_attribute("href") or "").strip()
+                if href and not href.lower().startswith("javascript:"):
+                    target_url = urljoin(self.page.url or self.dashboard_url, href)
+                    _LOGGER.info("🔗 Found MySmartEnergy link on dashboard: %s", target_url)
+        except Exception as exc:
+            _LOGGER.debug("Could not inspect dashboard for MySmartEnergy link: %s", exc)
+
+        referer = self.page.url if "myaccount.psegliny.com" in (self.page.url or "") else self.dashboard_url
+        if self.exceptional_dashboard_data:
+            captured_referer = (self.exceptional_dashboard_data.get("headers") or {}).get("referer")
+            if captured_referer and "myaccount.psegliny.com" in captured_referer:
+                referer = captured_referer
+        return target_url, referer
+
+    async def _navigate_to_mysmartenergy_and_collect_cookies(self) -> None:
+        """Navigate from MyAccount dashboard to MySmartEnergy and collect session cookies."""
+        _LOGGER.info("⚡ Step 5: Waiting for dashboard to settle and navigating to MySmartEnergy...")
+
+        # Give dashboard AJAX calls (including exceptionaldashboard) time to finish
+        await asyncio.sleep(3.0)
+
+        # Scroll to simulate browsing and let widgets finish initializing
+        await self.page.mouse.wheel(0, random.randint(600, 800))
+        await asyncio.sleep(random.uniform(1.0, 2.0))
+
+        try:
+            await self.page.wait_for_load_state('domcontentloaded', timeout=10000)
+        except Exception as e:
+            _LOGGER.warning(f"⚠️ DOM content load wait failed: {e}")
+
+        # Navigate directly with page.goto() so Chromium sends the full browser cookie
+        # jar (including host-only myaccount.psegliny.com auth cookies) instead of
+        # manually assembling a Cookie header on page.request.get(), which omitted
+        # host-only cookies and triggered a 302 redirect to /user/logout.
+        target_url, referer = await self._resolve_mysmartenergy_target()
+        _LOGGER.info("🔄 Navigating to MySmartEnergy via %s", target_url)
+        await self.page.goto(
+            target_url,
+            referer=referer,
+            wait_until='domcontentloaded',
+            timeout=25000,
+        )
+
+        # Wait for SSO redirects to land on MySmartEnergy Dashboard
+        if "mysmartenergy.psegliny.com/dashboard" not in (self.page.url or "").lower():
+            try:
+                await self.page.wait_for_url(
+                    lambda url: "mysmartenergy.psegliny.com/dashboard" in url.lower(),
+                    timeout=25000,
+                )
+            except Exception as e:
+                current_url = self.page.url or ""
+                if "mysmartenergy.psegliny.com" in current_url.lower():
+                    _LOGGER.warning(
+                        "⚠️ On MySmartEnergy (%s) but not /Dashboard; navigating directly...",
+                        current_url,
+                    )
+                    await self.page.goto(self.final_dashboard, wait_until='domcontentloaded', timeout=20000)
+                else:
+                    raise
+
+        try:
+            await self.page.wait_for_load_state('networkidle', timeout=10000)
+        except Exception as e:
+            _LOGGER.warning("⚠️ MySmartEnergy networkidle wait timed out (continuing): %s", e)
+
+        _LOGGER.info("✅ MySmartEnergy Dashboard loaded")
+
+        # Step 6: Capture cookies scoped to MySmartEnergy (including host-only cookies
+        # where domain == "mysmartenergy.psegliny.com" without a leading dot).
+        _LOGGER.info("🍪 Step 6: Capturing cookies from final dashboard...")
+        await asyncio.sleep(2.0)
+
+        mse_cookies = await self.context.cookies([self.final_dashboard])
+        for cookie in mse_cookies:
+            domain = (cookie.get("domain") or "").lstrip(".").lower()
+            if domain == "mysmartenergy.psegliny.com" or domain == "psegliny.com" or domain.endswith(".psegliny.com"):
+                if domain == "mysmartenergy.psegliny.com" or cookie["name"] not in self.login_cookies:
+                    self.login_cookies[cookie["name"]] = cookie["value"]
+                    _LOGGER.info(
+                        "🍪 Context cookie (%s): %s = %s...",
+                        cookie.get("domain"),
+                        cookie["name"],
+                        cookie["value"][:50],
+                    )
     
     async def continue_after_mfa(self, mfa_code: str) -> Optional[str]:
         """
@@ -630,6 +635,7 @@ class PSEGAutoLogin:
             _LOGGER.info("📝 Entering MFA code...")
             # Wait for code input - check main frame and iframes (Okta may use iframe)
             mfa_input_selectors = [
+                'input[name="credentials.passcode"]',
                 'input[name="answer"]',
                 'input[name="verificationCode"]',
                 'input[type="text"][autocomplete="one-time-code"]',
@@ -727,51 +733,13 @@ class PSEGAutoLogin:
             await asyncio.sleep(2.0)  # Let form submit
             _LOGGER.info("🔄 Waiting for dashboard after MFA...")
             await self.page.wait_for_url(lambda url: "myaccount.psegliny.com/dashboards" in url, timeout=25000)
-            await self.page.wait_for_load_state('networkidle')
+            try:
+                await self.page.wait_for_load_state('networkidle', timeout=15000)
+            except Exception as load_err:
+                _LOGGER.warning("⚠️ Dashboard networkidle wait timed out after MFA (continuing): %s", load_err)
             _LOGGER.info("✅ Dashboard loaded after MFA")
             
-            # Continue from Step 5 (exceptional dashboard)
-            await asyncio.sleep(3.0)
-            await self.page.mouse.wheel(0, random.randint(600, 800))
-            await asyncio.sleep(random.uniform(1.0, 2.0))
-            
-            if not self.exceptional_dashboard_data:
-                await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded')
-            else:
-                try:
-                    headers = self.exceptional_dashboard_data['headers']
-                    important_headers = {
-                        'accept': headers.get('accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'),
-                        'accept-language': headers.get('accept-language', 'en-US,en;q=0.5'),
-                        'referer': headers.get('referer', self.exceptional_dashboard),
-                        'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate',
-                        'sec-fetch-site': 'same-origin', 'upgrade-insecure-requests': '1'
-                    }
-                    context_cookies = await self.context.cookies()
-                    cookie_string = '; '.join([f"{c['name']}={c['value']}" for c in context_cookies if c['domain'] in ['.psegliny.com', '.myaccount.psegliny.com']])
-                    if cookie_string:
-                        important_headers['cookie'] = cookie_string
-                    response = await self.page.request.get(self.mysmartenergy_redirect, headers=important_headers)
-                    if response.status == 302:
-                        final_url = response.headers.get('location')
-                        if final_url:
-                            await self.page.goto(final_url, wait_until='domcontentloaded', timeout=20000)
-                        else:
-                            await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded', timeout=20000)
-                    else:
-                        await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded', timeout=20000)
-                except Exception as e:
-                    _LOGGER.warning(f"Manual redirect failed: {e}")
-                    await self.page.goto(self.mysmartenergy_redirect, wait_until='domcontentloaded', timeout=20000)
-            
-            await self.page.wait_for_url(lambda url: "mysmartenergy.psegliny.com/Dashboard" in url, timeout=20000)
-            await self.page.wait_for_load_state('networkidle', timeout=10000)
-            await asyncio.sleep(3.0)
-            
-            context_cookies = await self.context.cookies()
-            for cookie in context_cookies:
-                if cookie['domain'] in ['.psegliny.com', '.myaccount.psegliny.com', '.mysmartenergy.psegliny.com']:
-                    self.login_cookies[cookie['name']] = cookie['value']
+            await self._navigate_to_mysmartenergy_and_collect_cookies()
             
             return self.format_cookies_for_api()
         except Exception as e:

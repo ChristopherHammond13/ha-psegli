@@ -13,8 +13,9 @@ CONF_PASSWORD = "password"
 CONF_MFA_METHOD = "mfa_method"  # "email" or "sms"
 CONF_OFF_PEAK_RATE = "off_peak_rate"
 CONF_ON_PEAK_RATE = "on_peak_rate"
-DEFAULT_OFF_PEAK_RATE = 0.21  # $/kWh (PSEG LI Rate 194 typical Off-Peak all-in rate)
-DEFAULT_ON_PEAK_RATE = 0.36   # $/kWh (PSEG LI Rate 194 typical On-Peak all-in rate)
+DEFAULT_OFF_PEAK_RATE = 0.25  # $/kWh (PSEG LI Rate 194 all-in Off-Peak rate)
+DEFAULT_ON_PEAK_RATE = 0.42   # $/kWh (PSEG LI Rate 194 all-in On-Peak rate)
+DAILY_SERVICE_CHARGE = 0.56    # $/day (PSEG LI Rate 194 basic service charge)
 
 # Addon configuration
 CONF_ADDON_URL = "addon_url"

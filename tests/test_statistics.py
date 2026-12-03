@@ -209,7 +209,7 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
     async def test_cost_statistics_generation_and_sums(self):
         chart = august_15()
         chart["Meter #123 (194) - On-Peak"] = series([1.0, 2.0])
-        rates = {"off_peak": 0.21, "on_peak": 0.36}
+        rates = {"off_peak": 0.25, "on_peak": 0.42, "daily_service_charge": 0.56}
 
         result = await pseg.async_import_usage(None, chart, rates=rates)
         self.assertIn("psegli:off_peak_cost", result)
@@ -232,22 +232,22 @@ class RecorderTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(on_cost_meta["has_sum"])
         self.assertEqual(on_cost_meta["name"], "PSEG On Peak Cost")
 
-        # 2. Verify accurate cumulative sums
-        # Off-Peak: 0.012 * 0.21 = 0.00252, 0.048 * 0.21 = 0.01008, 0.504 * 0.21 = 0.10584
-        # Total cost = 0.00252 + 0.01008 + 0.10584 = 0.11844
+        # 2. Verify accurate cumulative sums with hourly service charge ($0.56 / 24 = 0.023333/hr)
+        # Off-Peak: 0.012 * 0.25 + 0.023333 = 0.026333
+        #           0.048 * 0.25 + 0.023333 = 0.035333 (cumulative 0.061666)
+        #           0.504 * 0.25 + 0.023333 = 0.149333 (cumulative 0.210999)
         off_rows = sorted(self.rows["psegli:off_peak_cost"].items())
         # First row is anchor with 0.0
         self.assertEqual(off_rows[0][1], 0.0)
-        self.assertAlmostEqual(off_rows[1][1], 0.00252)
-        self.assertAlmostEqual(off_rows[2][1], 0.0126)
-        self.assertAlmostEqual(off_rows[3][1], 0.11844)
+        self.assertAlmostEqual(off_rows[1][1], 0.026333)
+        self.assertAlmostEqual(off_rows[2][1], 0.061666)
+        self.assertAlmostEqual(off_rows[3][1], 0.210999)
 
-        # On-Peak: 1.0 * 0.36 = 0.36, 2.0 * 0.36 = 0.72
-        # Total cost = 0.36 + 0.72 = 1.08
+        # On-Peak: 1.0 * 0.42 = 0.42, 2.0 * 0.42 = 0.84 (cumulative 1.26)
         on_rows = sorted(self.rows["psegli:on_peak_cost"].items())
         self.assertEqual(on_rows[0][1], 0.0)
-        self.assertAlmostEqual(on_rows[1][1], 0.36)
-        self.assertAlmostEqual(on_rows[2][1], 1.08)
+        self.assertAlmostEqual(on_rows[1][1], 0.42)
+        self.assertAlmostEqual(on_rows[2][1], 1.26)
 
     async def test_monotonic_offset_picks_maximum_sum_before_first(self):
         earlier_1 = datetime(2026, 8, 15, 8, tzinfo=timezone.utc).timestamp()

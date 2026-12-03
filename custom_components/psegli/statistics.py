@@ -10,6 +10,14 @@ from zoneinfo import ZoneInfo
 LOCAL_TIME = ZoneInfo("America/New_York")
 GENERATION_METER = re.compile(r"^Meter\s+#\S+g(?:\s|$)", re.IGNORECASE)
 
+try:
+    from .const import DAILY_SERVICE_CHARGE
+except ImportError:
+    try:
+        from custom_components.psegli.const import DAILY_SERVICE_CHARGE
+    except ImportError:
+        DAILY_SERVICE_CHARGE = 0.56
+
 
 def date_windows(start: datetime, end: datetime):
     """Inclusive date ranges below PSEG's silent hourly-response limit."""
@@ -124,7 +132,9 @@ async def async_import_usage(hass, chart_data: dict, *, exports_only: bool = Fal
             tariff = "off_peak" if "off_peak" in statistic_id else "on_peak" if "on_peak" in statistic_id else None
             rate = rates.get(tariff) if tariff else None
             if rate is not None and rate > 0:
-                cost_points = [(ts, round(energy * rate, 6)) for ts, energy in points]
+                service_charge = rates.get("daily_service_charge", DAILY_SERVICE_CHARGE)
+                hourly_service_charge = round(service_charge / 24.0, 6) if tariff == "off_peak" else 0.0
+                cost_points = [(ts, round(energy * rate + hourly_service_charge, 6)) for ts, energy in points]
                 cost_statistic_id = f"psegli:{tariff}_cost"
                 cost_previous = await recorder.async_add_executor_job(
                     statistics_during_period, hass, datetime(1970, 1, 1, tzinfo=timezone.utc),
